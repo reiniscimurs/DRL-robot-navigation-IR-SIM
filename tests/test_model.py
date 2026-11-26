@@ -98,7 +98,7 @@ def test_max_bound_models(model, state_dim):
 
 
 def test_marl_models():
-    sim = MARL_SIM("/tests/test_marl_world.yaml", disable_plotting=True)
+    sim = MARL_SIM(str(PROJECT_ROOT / "tests/test_marl_world.yaml"), disable_plotting=True)
     test_model = marlTD3(
         state_dim=11,
         action_dim=2,

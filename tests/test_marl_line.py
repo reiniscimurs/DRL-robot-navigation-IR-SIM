@@ -1,10 +1,26 @@
+import random
+
 import numpy as np
 import pytest
 import torch
 
-from robot_nav.models.MARL.Attention.iga import Attention
+from robot_nav.models.MARL.marlTD3.marlTD3 import TD3, TrainingConfig
 from robot_nav.replay_buffer import JointReplayBuffer
 from robot_nav.SIM_ENV.marl_line_sim import MARL_LINE_SIM
+
+
+def make_model(tmp_path, **kwargs):
+    return TD3(18, 2, 1, "cpu", kwargs.pop("num_robots", 5), attention="iga",
+               embedding_dim=16, log_dir=tmp_path / "logs", save_directory=tmp_path, **kwargs)
+
+
+def populated_replay(count=5):
+    replay = JointReplayBuffer(10)
+    for _ in range(4):
+        state = np.random.randn(count, 18).astype(np.float32)
+        replay.add(state, np.random.uniform(-1, 1, (count, 2)), np.random.randn(count),
+                   np.zeros(count), state + 0.01)
+    return replay
 
 
 def test_avoidance_reward_allows_moving_detour_without_rewarding_waiting():
@@ -16,204 +32,234 @@ def test_avoidance_reward_allows_moving_detour_without_rewarding_waiting():
     assert reward(1, 0.8, 0.5, 0.5) < reward(0.25, 0.15, 0.5, 0.5)
 
 
-def test_nearest_robot_penalty_is_small_bounded_and_increases_with_proximity():
+def test_nearest_robot_penalty_matches_current_reward():
     reward = MARL_LINE_SIM.get_reward
     baseline = reward(0, 0, 0.5, 0)
-    penalties = [baseline - reward(0, 0, 0.5, 0, d)
-                 for d in (3, 2, 1, 0.5, 0)]
-    assert penalties == pytest.approx([0, 0, 0.025, 0.05625, 0.1])
+    penalties = [baseline - reward(0, 0, 0.5, 0, distance) for distance in (6, 5, 3, 1, 0)]
+    assert penalties == pytest.approx([0, 0, 1.92, 7.68, 12])
 
 
 def test_scene_reward_uses_nearest_peer_and_excludes_self():
     sim = MARL_LINE_SIM(disable_plotting=True)
     try:
         sim.reset(randomize=False)
-        # Isolate proximity shaping from collisions and keep the third peer far away.
         sim.env.robot_list[1].set_state(sim.env.robot_list[0].state.copy()
                                        + np.array([[1.0], [0.0], [0.0]]))
-        state, rewards, _ = sim._observe(np.zeros((3, 2)))
+        state, rewards, _ = sim._observe(np.zeros((sim.num_robots, 2)))
         base = sim.get_reward(state[0, 4], state[0, 9], 0, 0)
-        assert rewards[0] == pytest.approx(base - 0.025, abs=1e-6)
-        far_base = sim.get_reward(state[2, 4], state[2, 9], 0, 0)
-        assert rewards[2] == pytest.approx(far_base, abs=1e-6)
+        assert rewards[0] == pytest.approx(base - 7.68, abs=1e-5)
     finally:
         sim.env.end()
 
 
-def test_evaluation_counts_collision_episodes_without_counting_goal_termination():
-    from types import SimpleNamespace
-    from robot_nav.marl_line_train import evaluate
-
-    class Scene:
-        def __init__(self):
-            self.episode = 0
-            self.env = SimpleNamespace(robot_list=[SimpleNamespace(collision=False)] * 2)
-
-        def reset(self, randomize=False):
-            self.episode += 1
-            return np.zeros((2, 18))
-
-        def step(self, actions, weights):
-            for robot in self.env.robot_list:
-                robot.collision = self.episode == 1
-            return np.zeros((2, 18)), np.ones(2), np.ones(2, dtype=bool)
-
-    logged = {}
-    model = SimpleNamespace(
-        actor=torch.nn.Identity(),
-        writer=SimpleNamespace(add_scalar=lambda tag, value, epoch: logged.update({tag: value})),
-        get_action=lambda state, noise: (np.zeros((2, 2)), None, None),
-    )
-    assert evaluate(model, 1, Scene(), eval_episodes=2) == 1
-    assert logged["eval/collision_episodes"] == 1
-    assert logged["eval/collision_rate"] == 0.5
-    assert model.actor.training
-
-
-def test_joint_replay_keeps_scene_alignment_and_copies():
-    replay = JointReplayBuffer(3)
-    states = np.arange(54).reshape(3, 18)
-    replay.add(states, np.zeros((3, 2)), np.arange(3), np.zeros(3), states + 1)
-    states[:] = -1
-    s, a, r, done, next_s = replay.sample_batch(8)
-    assert s.shape == (1, 3, 18)
-    np.testing.assert_array_equal(next_s - s, 1)
-    np.testing.assert_array_equal(r[0], np.arange(3))
-    with pytest.raises(ValueError):
-        replay.add(states, np.zeros((3, 2)), 1, False, states)
-
-
-def test_disabled_iga_edges_isolate_local_policy_features():
-    attention = Attention(16, local_state_dim=12).eval()
-    with torch.no_grad():
-        attention.hard_encoding.weight.zero_()
-        attention.hard_encoding.bias.copy_(torch.tensor([100., -100.]))
-        observation = torch.randn(1, 3, 18)
-        original = attention(observation)[0]
-        changed = observation.clone()
-        changed[:, 1:] += 10
-        updated = attention(changed)[0]
-    torch.testing.assert_close(original[0], updated[0])
-    assert not torch.allclose(original[1:], updated[1:])
-
-
-def test_scene_reset_step_and_collision():
+def test_five_agent_scene_reset_step_and_collision():
     sim = MARL_LINE_SIM(disable_plotting=True)
     try:
         state = sim.reset(randomize=False)
-        assert state.shape == (3, sim.state_dim)
+        assert sim.num_robots == 5
+        assert state.shape == (5, 18)
         for i, path in enumerate(sim.trajectories):
             np.testing.assert_allclose(state[i, :2], path.point_at(0))
             assert state[i, 9] == pytest.approx(0, abs=1e-6)
         before = [robot.state.copy() for robot in sim.env.robot_list]
-        next_state, rewards, dones = sim.step(np.array([[0.5, 0]] * 3))
+        next_state, rewards, dones = sim.step(np.array([[0.5, 0]] * sim.num_robots))
         for previous, robot in zip(before, sim.env.robot_list):
             assert np.linalg.norm(robot.state[:2] - previous[:2]) == pytest.approx(0.15)
         assert np.isfinite(next_state).all() and np.isfinite(rewards).all()
         assert not dones.any()
         sim.env.robot_list[1].set_state(sim.env.robot_list[0].state.copy())
-        _, rewards, dones = sim.step(np.zeros((3, 2)))
+        _, rewards, dones = sim.step(np.zeros((sim.num_robots, 2)))
         assert dones[:2].all()
-        assert (rewards[:2] < -10).all()
+        assert (rewards[:2] < -100).all()
+        assert sim.last_info["collisions"][:2].all()
     finally:
         sim.env.end()
 
 
-def test_iga_td3_updates_with_partial_joint_batch(tmp_path):
-    from robot_nav.models.MARL.marlTD3.marlTD3 import TD3
+@pytest.mark.parametrize("scenario", ["configured", "separated", "merging", "overtaking", "mixed"])
+def test_scene_families_start_valid_and_have_five_paths(scenario):
+    sim = MARL_LINE_SIM(disable_plotting=True)
+    try:
+        state = sim.reset(randomize=False, scenario=scenario)
+        assert state.shape == (5, 18)
+        assert np.isfinite(state).all()
+        assert not sim.last_info["departures"].any()
+        positions = state[:, :2]
+        distances = np.linalg.norm(positions[:, None] - positions[None, :], axis=-1)
+        np.fill_diagonal(distances, np.inf)
+        assert distances.min() > 0.4
+    finally:
+        sim.env.end()
+
+
+def test_joint_replay_keeps_scene_alignment_and_copies():
+    replay = JointReplayBuffer(3)
+    states = np.arange(90).reshape(5, 18)
+    replay.add(states, np.zeros((5, 2)), np.arange(5), np.zeros(5), states + 1)
+    states[:] = -1
+    s, a, r, done, next_s = replay.sample_batch(8)
+    assert s.shape == (1, 5, 18)
+    np.testing.assert_array_equal(next_s - s, 1)
+    np.testing.assert_array_equal(r[0], np.arange(5))
+    with pytest.raises(ValueError):
+        replay.add(states, np.zeros((5, 2)), 1, False, states)
+
+
+@pytest.mark.parametrize("graph_mode", ["learned", "full", "none"])
+def test_td3_updates_with_partial_batch_and_global_delayed_cadence(tmp_path, graph_mode):
+    model = make_model(tmp_path, graph_mode=graph_mode)
+    replay = populated_replay()
+    try:
+        before = model.actor.policy_head[0].weight.detach().clone()
+        first = model.train(replay, iterations=1, batch_size=8)
+        assert "actor_loss" not in first
+        assert torch.equal(before, model.actor.policy_head[0].weight)
+        second = model.train(replay, iterations=1, batch_size=8)
+        assert model.actor_updates == 1
+        assert not torch.equal(before, model.actor.policy_head[0].weight)
+        assert np.isfinite(list(second.values())).all()
+        assert all(parameter.grad is None for parameter in model.critic.parameters())
+        assert all(parameter.grad is None for parameter in model.actor_target.parameters())
+        assert all(parameter.grad is None for parameter in model.critic_target.parameters())
+        assert model.get_action(replay.buffer[0][0], False)[0].shape == (5, 2)
+    finally:
+        model.writer.close()
+
+
+@pytest.mark.parametrize("terminal,expected", [(True, 7.), (False, 106.)])
+def test_td_target_stops_at_terminal_but_bootstraps_truncation(tmp_path, terminal, expected):
+    model = make_model(tmp_path)
+    replay = JointReplayBuffer(2)
+    state = np.random.randn(5, 18)
+    replay.add(state, np.zeros((5, 2)), np.full(5, 7.), np.full(5, terminal), state)
+    hook = model.critic_target.register_forward_hook(
+        lambda module, args, output: tuple(torch.full_like(q, 100) for q in output))
+    try:
+        metrics = model.train(replay, 1, 2)
+        assert metrics["target_q"] == pytest.approx(expected)
+    finally:
+        hook.remove()
+        model.writer.close()
+
+
+def test_checkpoint_resume_reproduces_next_update_replay_and_randomness(tmp_path):
+    torch.manual_seed(3)
+    np.random.seed(3)
+    model = make_model(tmp_path, training_config=TrainingConfig(
+        communication_weight=0.2, communication_warmup=5, entropy_decay_steps=7))
+    replay = populated_replay()
+    restored = None
+    try:
+        model.train(replay, 3, 3)
+        model.save("resume", tmp_path, replay, {"epoch": 2})
+        expected_metrics = model.train(replay, 1, 3)
+        expected_parameters = {name: parameter.detach().clone()
+                               for name, parameter in model.actor.named_parameters()}
+        expected_random = (torch.rand(3), np.random.rand(3), random.random())
+        restored = make_model(tmp_path)
+        restored_replay = JointReplayBuffer(1)
+        extra = restored.load("resume", tmp_path, restored_replay)
+        assert extra == {"epoch": 2}
+        assert restored.gradient_steps == 3
+        assert restored.training_config == model.training_config
+        assert restored_replay.size() == replay.size()
+        actual_metrics = restored.train(restored_replay, 1, 3)
+        assert actual_metrics == pytest.approx(expected_metrics, rel=1e-6)
+        for name, parameter in restored.actor.named_parameters():
+            torch.testing.assert_close(parameter, expected_parameters[name])
+        torch.testing.assert_close(torch.rand(3), expected_random[0])
+        np.testing.assert_array_equal(np.random.rand(3), expected_random[1])
+        assert random.random() == expected_random[2]
+    finally:
+        model.writer.close()
+        if restored:
+            restored.writer.close()
+
+
+def test_evaluation_preserves_rng_and_reports_tracking_and_graph_metrics(tmp_path):
+    from robot_nav.marl_line_train import evaluate
 
     sim = MARL_LINE_SIM(disable_plotting=True)
-    model = TD3(sim.state_dim, 2, 1, torch.device('cpu'), sim.num_robots,
-                attention='iga', save_directory=tmp_path)
+    model = make_model(tmp_path)
     try:
-        state = sim.reset(randomize=False)
-        actions, _, _ = model.get_action(state, False)
-        assert actions.shape == (3, 2)
-        next_state, rewards, done = sim.step(np.zeros((3, 2)))
-        replay = JointReplayBuffer(4)
-        replay.add(state, actions, rewards, done, next_state)
-        before = model.actor.policy_head[0].weight.detach().clone()
-        model.train(replay, iterations=1, batch_size=8)
-        assert not torch.equal(before, model.actor.policy_head[0].weight)
-        assert all(torch.isfinite(p).all() for p in model.actor.parameters())
+        torch.manual_seed(8)
+        np.random.seed(8)
+        torch_before, numpy_before = torch.get_rng_state().clone(), np.random.get_state()
+        first = evaluate(model, 1, sim, eval_episodes=2, max_steps=3, seed=900)
+        torch.testing.assert_close(torch.get_rng_state(), torch_before)
+        np.testing.assert_array_equal(np.random.get_state()[1], numpy_before[1])
+        second = evaluate(model, 1, sim, eval_episodes=2, max_steps=3, seed=900)
+        assert first == second
+        assert first["truncation_rate"] == 1
+        assert 0 <= first["edge_density"] <= 1
+        assert 0 <= first["multiple_neighbor_fraction"] <= 1
+        assert np.isfinite(first["tracking_rmse"])
+        assert model.actor.training
     finally:
         model.writer.close()
         sim.env.end()
 
 
-def test_selector_entropy_has_gradients_without_selected_connections():
-    attention = Attention(16).eval()
-    with torch.no_grad():
-        attention.hard_encoding.weight.zero_()
-        attention.hard_encoding.bias.copy_(torch.tensor([2., -2.]))
-    _, _, _, entropy, weights, _ = attention(torch.randn(2, 2, 11))
-    assert (weights < 0.5).all()  # No messages: only selector entropy contributes.
-    expected = torch.distributions.Categorical(logits=torch.tensor([2., -2.])).entropy()
-    torch.testing.assert_close(entropy, expected)
-    (-entropy).backward()
-    grad = attention.hard_encoding.bias.grad
-    assert torch.isfinite(grad).all()
-    # Gradient descent on -entropy moves the two logits toward each other.
-    assert grad[0] > 0 and grad[1] < 0
-    assert attention.hard_encoding.weight.grad.abs().sum() > 0
+def test_edge_ablation_only_removes_selected_edges():
+    from types import SimpleNamespace
+    from robot_nav.marl_line_train import ablated_adjacency
+
+    graph = SimpleNamespace(gates=torch.tensor([[[0., 1., 1.], [0., 0., 0.], [1., 1., 0.]]]),
+                            weights=torch.tensor([[[0., .2, .8], [0., 0., 0.], [.9, .1, 0.]]]))
+    weakest = ablated_adjacency(graph, "weakest")
+    strongest = ablated_adjacency(graph, "strongest")
+    assert weakest[0, 0, 2] and not weakest[0, 0, 1]
+    assert strongest[0, 0, 1] and not strongest[0, 0, 2]
+    assert not weakest[0, 1].any()
+    assert not ablated_adjacency(graph, "all").any()
 
 
-def test_soft_attention_entropy_retains_gradients_and_is_not_degree_scaled():
-    from robot_nav.models.MARL.Attention.iga import GoalAttentionLayer, entropy_from_attention
+def test_evaluation_distinguishes_collisions_from_completion(tmp_path):
+    from robot_nav.marl_line_train import evaluate
 
-    torch.manual_seed(10)
-    layer = GoalAttentionLayer(8, 10, 8)
-    edges = torch.tensor([[1, 2], [0, 0]])
-    _, probabilities = layer(torch.randn(3, 8), edges, torch.randn(2, 10))
-    entropy = entropy_from_attention(probabilities, edges[1], 3)
-    torch.testing.assert_close(entropy, -(probabilities * (probabilities + 1e-10).log()).sum())
-    (-entropy).backward()
-    grad = layer.attn_score_layer[-1].weight.grad
-    assert torch.isfinite(grad).all() and grad.abs().sum() > 0
+    class Scene:
+        num_robots = 5
+        episode = 0
 
+        def reset(self, **kwargs):
+            self.episode += 1
+            return np.zeros((5, 18))
 
-def test_single_robot_entropy_is_finite_zero():
-    attention = Attention(16)
-    entropy = attention(torch.randn(1, 1, 11))[3]
-    assert entropy.item() == 0
-    entropy.backward()
-    assert torch.isfinite(attention.hard_encoding.bias.grad).all()
+        def step(self, actions, weights):
+            self.last_info = {
+                "tracking_error": np.zeros(5), "progress": np.ones(5),
+                "collisions": np.full(5, self.episode == 1),
+                "completions": np.full(5, self.episode == 2),
+                "departures": np.zeros(5, dtype=bool),
+            }
+            return np.zeros((5, 18)), np.ones(5), np.ones(5, dtype=bool)
 
-
-def test_task_gradient_reaches_selector_without_auxiliary_losses():
-    from robot_nav.models.MARL.marlTD3.marlTD3 import Actor, Critic
-
-    torch.manual_seed(31)
-    actor = Actor(2, 16, 'iga')
-    critic = Critic(2, 16, 'iga')
-    state = torch.randn(2, 3, 11)
-    actions = actor(state)[0]
-    q1, q2, *_ = critic(state, actions)
-    (-q1.mean() + q2.square().mean()).backward()
-    for network in (actor, critic):
-        grad = network.attention.hard_encoding.weight.grad
-        assert grad is not None and torch.isfinite(grad).all()
-        assert grad.abs().sum() > 0
+    model = make_model(tmp_path)
+    try:
+        metrics = evaluate(model, 1, Scene(), eval_episodes=2, max_steps=2)
+        assert metrics["collision_rate"] == 0.5
+        assert metrics["agent_completion_rate"] == 0.5
+        assert metrics["truncation_rate"] == 0
+        assert metrics["avg_reward"] == 1
+    finally:
+        model.writer.close()
 
 
-def test_message_gate_scales_after_softmax_without_renormalization():
-    from robot_nav.models.MARL.Attention.iga import GoalAttentionLayer
+def test_cli_runs_and_resumes_at_epoch_boundary(tmp_path):
+    from robot_nav.marl_line_train import main
 
-    layer = GoalAttentionLayer(8, 10, 8)
-    nodes, attributes = torch.randn(3, 8), torch.randn(2, 10)
-    edges = torch.tensor([[1, 2], [0, 0]])
-    full = layer(nodes, edges, attributes, torch.ones(2))[0]
-    half = layer(nodes, edges, attributes, torch.full((2,), 0.5))[0]
-    closed = layer(nodes, edges, attributes, torch.zeros(2))[0]
-    torch.testing.assert_close(half, full * 0.5)
-    torch.testing.assert_close(closed, torch.zeros_like(full))
-
-
-def test_connection_cost_reduces_probability():
-    attention = Attention(16)
-    logits = attention(torch.randn(2, 3, 11))[1].view(2, 3, 3)
-    mask = ~torch.eye(3, dtype=torch.bool)
-    cost = logits.sigmoid()[:, mask].mean()
-    cost.backward()
-    grad = attention.hard_encoding.bias.grad
-    assert grad[1] > 0 and grad[0] < 0
+    args = ["--headless", "--device", "cpu", "--epochs", "1",
+            "--episodes-per-epoch", "2", "--max-steps", "3",
+            "--training-iterations", "2", "--batch-size", "2",
+            "--eval-episodes", "1", "--embedding-dim", "8",
+            "--save-directory", str(tmp_path), "--log-dir", str(tmp_path / "logs")]
+    path = main(args)
+    before = torch.load(path, weights_only=True)
+    assert before["architecture"]["num_robots"] == 5
+    assert before["gradient_steps"] == 2
+    path = main(args + ["--epochs", "2", "--resume", str(path)])
+    resumed = torch.load(path, weights_only=True)
+    assert resumed["gradient_steps"] == 4
+    assert resumed["extra_state"]["epoch"] == 2
+    assert resumed["extra_state"]["episode"] == 4
+    assert len(resumed["replay"]["columns"][0]) == 12

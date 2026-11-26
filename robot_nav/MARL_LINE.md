@@ -1,61 +1,152 @@
-Run multi-robot line following from the repository root:
+Train five robots on moving spline references from the repository root:
 
-```bash
-python -m robot_nav.marl_line_train --headless
-```
+    poetry run python -m robot_nav.marl_line_train --headless --seed 0
 
-The existing single-robot entry point `robot_nav.rl_line_train` remains available.
-Edit `worlds/marl_line_world.yaml` to set the robot count and one reference path
-per robot. References use the same `SplineTrajectory` interpolation and
-lookahead distances as the single-robot trainer. Interior waypoints and initial
-poses vary on training resets; evaluation uses the configured paths and poses.
+The default world, robot_nav/worlds/marl_line_world.yaml, contains five robots
+and five trajectories. Each receiver can select any subset of four peers.
+A single retained peer correctly gets softmax weight one; two or more retained
+peers allow learned relative weighting. There is no minimum-degree constraint.
+Zero-neighbor robots continue using their local trajectory policy.
 
-The shared MARL TD3 actor produces all robot actions in one call. Both actor and
-critic exchange peer information only through the existing IGA geometry and
-attention edges. Each policy head receives its own encoding plus its IGA output;
-there is no flattened global-state or joint-action input to the policy or critic.
+The single-robot entry point robot_nav.rl_line_train remains available.
 
-Each observation is `[x, y, cos(theta), sin(theta), distance, cos(projection_angle),
-sin(projection_angle), linear_velocity, angular_velocity, tangent_heading_error,
-lookahead_forward_1, lookahead_left_1, ..., target_x, target_y]`.
-The target is three arc units ahead and occupies IGA's existing goal fields.
-The local encoder includes heading error and lookahead points; peer messages
-retain IGA's existing pose, velocity and target geometry. Original 11-feature
-IGA observations and checkpoints keep their original encoder dimensions.
-Line-following checkpoints have a larger input encoder and are saved as
-`IGA-line` under the existing MARL checkpoint directory.
+## Actor and graph
 
-`JointReplayBuffer` stores entire synchronized scene transitions. Rewards use
-the original tracking formula with a 20-point collision penalty. Any collision,
-path completion (within 0.3 of the endpoint), or departure from world bounds
-ends the scene for all robots and marks all agents terminal. Step limits truncate
-the episode and retain bootstrapping. Collision mode is unobstructed so IRSim
-reports collisions while this wrapper controls episode termination.
+Each observation is [x, y, cos(theta), sin(theta), distance,
+cos(projection_angle), sin(projection_angle), linear_velocity, angular_velocity,
+tangent_heading_error, lookahead_forward_1, lookahead_left_1, ...,
+target_x, target_y]. Velocities use physical units. The target is three arc
+units ahead on the reference path. The local encoder receives all local features
+between the pose and final target coordinates, including lookahead information.
 
-Evaluation disables exploration and stochastic IGA edge selection. Training
-keeps IGA Gumbel sampling with learned connections. Metrics and
-checkpoint cadence follow MARL TD3; a final checkpoint is saved on completion.
-Useful quick-run options include `--epochs`, `--episodes-per-epoch`,
-`--max-steps`, `--training-iterations`, `--batch-size`, and `--eval-episodes`.
+Hard selection uses the receiver's local embedding and seven pair features:
+distance, bearing cosine/sine in the receiver frame, sender heading cosine/sine,
+and sender linear/angular velocity. One Bernoulli variable selects each directed
+peer edge. Self-edges are excluded. Initial probabilities are near 0.5.
 
-Connection learning uses no BCE or distance-based labels. During training every
-peer edge is evaluated and its message is multiplied by its Gumbel gate after
-softmax, without renormalization. Evaluation thresholds gates at 0.5 while
-preserving that attention normalization. Displayed connection strengths include
-the gate. Selector logits returned by IGA are open-minus-closed log-odds.
+IGA rebuilds a sparse graph from the binary samples. It then constructs the
+selected edges' additional features: distance and bearing cosine/sine from the
+receiver to the sender's target. Both distance features use the same 12-unit
+scale. Soft attention normalizes only over selected incoming edges. The decoder
+combines this context with the receiver's own embedding.
 
-The actor minimizes `-Q + communication_weight * mean_peer_probability
-- entropy_weight * entropy`. The critic minimizes TD error minus the entropy
-bonus and has no communication cost. Entropy includes binary selector entropy
-and soft attention entropy over candidate peers. Defaults ramp actor cost from
-zero to 0.01 over 1,000 gradient steps and decay entropy from 0.01 to zero over
-10,000 steps. `TD3.train` exposes `communication_weight`, `communication_warmup`,
-`entropy_weight`, `entropy_decay_steps`, and `final_entropy_weight`. Schedules
-persist across training calls within a run; loading weights starts them afresh.
-These starting values require validation in a full training run.
+Basic metadata must be observable/advertised to discover candidate peers.
+Sparsity concerns selected message exchange, not elimination of peer discovery.
 
-Displayed training and evaluation show connection lines using the actor's actual
-`gate * soft_attention` weights. Thicker, more opaque lines indicate stronger
-connections; the color identifies the receiving robot. Opposite directions are
-slightly offset to keep both visible. Closed connections are hidden, and the
-lines refresh alongside the existing projection and lookahead markers.
+Attention returns named features and diagnostics. Probability, gate and weight
+matrices have shape [batch, receiver, sender]; sparse indices use flattened
+[source, destination]. TD3.get_action returns action, logits and actual message
+weights, with the batch dimension removed for a single scene. Plotted edge width
+and opacity reflect the actual weights.
+
+## One continuous training procedure
+
+There are no connection labels, BCE objectives, supervised pretraining, forced
+connections or separate training phases. All learned components update during
+the same run after initial replay collection.
+
+* Two independent, training-only graph critics use every peer's state and joint
+  actions. Their only loss is the twin TD error. Their graph is independent of
+  actor connectivity.
+* The continuous actor gradient through Q trains the local encoder, selected-edge
+  features, soft attention and action decoder.
+* A score-function gradient trains the binary selector:
+  -stop_gradient(mean_agent_Q - baseline(state)) * log P(graph | state).
+  Joint log probability includes both open and closed decisions. The state-only
+  baseline is permutation invariant and trained against detached mean Q.
+* Actor regularization adds communication_weight * mean_peer_probability and
+  subtracts entropy_weight * mean_binary_entropy. Costs exclude self-edges and
+  are zero for a single robot. Soft attention entropy is logged, not optimized.
+
+The score-function estimator avoids differentiating through deleted edges. It
+can have substantial variance; critic accuracy and baseline quality matter.
+There is no guarantee that a short run learns useful sparse graphs.
+
+Defaults ramp connection cost from zero to 0.01 over 10,000 critic updates and
+decay binary entropy weight from 0.01 to 0.0001 over the same interval. These are
+starting settings requiring multi-seed validation against navigation performance.
+CLI options expose both weights and schedules; TrainingConfig also controls
+the usual TD3 settings. A zero communication warmup applies full cost immediately;
+zero entropy decay steps keeps the initial entropy coefficient constant.
+
+Rollout and actor-update graphs are sampled. Target actor graphs are independently
+sampled under no_grad. Evaluation thresholds at probability > 0.5 and adds no
+action noise. Sampling modes are explicit. Delayed updates use the global critic
+update counter across train calls and resumes.
+
+## Scene distribution and rewards
+
+--scenario mixed samples configured crossings, separated paths, merging and
+overtaking corridors throughout training. Interior waypoints and initial poses
+also vary. Individual families can be selected with --scenario.
+
+The task reward remains:
+
+    2*v - 0.5*max(distance-0.3,0) - 0.5*max(abs(heading_error)-0.2,0)
+        - 0.1*abs(angular_velocity) - 12*clip(1-nearest_peer_distance/5,0,1)^2
+        - 100*collision
+
+This proximity term is an environment reward, not a graph label. Joint replay
+stores synchronized scenes. Any collision, any agent reaching its endpoint
+(within 0.3 units), or any departure from world bounds ends the whole scene.
+Time limits truncate and retain bootstrapping. Completion metrics report the
+fraction of agents actually at their endpoint when the scene ends.
+
+## Checkpoints and evaluation
+
+New runs use names such as iga-line-5-learned-seed0. They do not overwrite the
+old IGA-line weights. A versioned *_training.pth snapshot contains actor and
+critic targets, all optimizers, the learned baseline, schedule settings and
+counters, replay, RNG state and epoch-boundary trainer state.
+
+    poetry run python -m robot_nav.marl_line_train --headless --seed 0 \
+      --resume robot_nav/models/MARL/marlTD3/checkpoint/iga-line-5-learned-seed0_training.pth \
+      --epochs 120
+
+Resume with matching architecture, seed, world and rollout/update settings.
+Training schedules come from the checkpoint. Legacy weight-only checkpoints
+are incompatible with the new critic and normalized feature contract.
+Snapshots resume at epoch boundaries; simulator state partway through an episode
+is not stored. CUDA execution may still have nondeterministic kernels.
+
+Held-out evaluation cycles through scene families using fixed separate seeds.
+It restores training RNG state afterward. TensorBoard logs tracking RMSE,
+collisions, progress, completion, edge density, neighbors per agent, isolation,
+multiple-neighbor fraction, edge switching and soft entropy. Pass
+--metrics-file results/run.jsonl to append machine-readable epoch summaries.
+
+Evaluate a checkpoint with --resume ... --eval-only. Use
+--eval-edge-ablation weakest, strongest, or all to remove selected edges
+during evaluation. Weakest/strongest remove one selected incoming edge per
+receiver. These interventions evaluate usefulness; they do not train the selector.
+
+## Comparisons
+
+Run each setting with the same seeds (at least 0, 1, 2), world, training budget,
+evaluation seeds and scenarios:
+
+| Setting | CLI options |
+| --- | --- |
+| Learned sparse IGA | --attention iga --graph-mode learned |
+| Learned IGA without cost | --attention iga --graph-mode learned --communication-weight 0 |
+| Fully connected | --attention iga --graph-mode full |
+| Local-only control | --attention iga --graph-mode none |
+| G2ANet comparison | --attention g2anet --graph-mode learned |
+
+The G2ANet comparison uses the same trajectory features and independent critics.
+It retains relaxed Gumbel selection and candidate-neighbor softmax followed by
+gate multiplication. Its selector learns by the pathwise action gradient rather
+than a score-function loss. It uses deterministic binary gates in evaluation,
+so report the resulting training/evaluation difference when comparing it to IGA.
+
+Compare connectivity savings alongside collisions, tracking and progress.
+Example acceptance criteria to set before experiments: tracking RMSE within 5%
+of the fully connected baseline, no increase in collision rate beyond sampling
+uncertainty, and no loss of progress/completion. Fewer edges alone is insufficient.
+
+A short integration run (not a convergence experiment):
+
+    poetry run python -m robot_nav.marl_line_train --headless --device cpu \
+      --epochs 1 --episodes-per-epoch 2 --max-steps 8 --training-iterations 2 \
+      --batch-size 4 --eval-episodes 2 --embedding-dim 16 \
+      --save-directory /tmp/marl-smoke --log-dir /tmp/marl-smoke/logs
