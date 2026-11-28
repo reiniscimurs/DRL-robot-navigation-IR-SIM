@@ -59,3 +59,42 @@ Displayed training and evaluation show connection lines using the actor's actual
 connections; the color identifies the receiving robot. Opposite directions are
 slightly offset to keep both visible. Closed connections are hidden, and the
 lines refresh alongside the existing projection and lookahead markers.
+
+## Interactive validator
+
+Draw paths for any number of robots and watch a trained policy follow them:
+
+```bash
+python -m robot_nav.marl_line_web                  # browser, http://localhost:8765
+python -m robot_nav.marl_line_validate             # desktop window
+python -m robot_nav.marl_line_validate --random 5  # desktop, 5 random curves
+```
+
+Each path you draw adds one robot. Robots start on their path's first point,
+facing along it, and the policy drives them until you exit the run. A robot
+that finishes, collides or leaves the world stops in place and stays visible
+to the others; the clock stops once every robot has stopped. On exit the paths
+remain for editing and a per-robot report is printed.
+
+| Key | Action |
+|---|---|
+| drag | add a robot |
+| right-click a path | remove it |
+| `r` | random curves, keeping the robot count |
+| `z` | undo the last path |
+| `c` | remove all paths |
+| `enter` | run |
+| `esc` | exit the run |
+
+By default the newest actor checkpoint in the MARL checkpoint directory is
+loaded; `--model IGA-line` or a `.pth` path picks another and
+`--checkpoint-dir` changes the folder. In the browser, the model name in the
+header lists that folder's checkpoints and loads any `.pth` by path.
+
+Random curves are six-waypoint random walks, 25-50 m long, turning at most
+0.6 rad per segment, with starts and ends at least 3 m apart; `--seed N` makes
+them reproducible. The IGA actor accepts any number of robots, so scenes larger
+than the training scene test scalability. The validator loads only the actor
+and runs it deterministically, with exploration noise off and IGA gates
+thresholded as in evaluation. The desktop window needs a matplotlib GUI
+backend (`pip install PyQt6`, plus `libxcb-cursor0` on X11).

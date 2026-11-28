@@ -1,0 +1,798 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Line Validator</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%235b9bff'/%3E%3Cpath d='M4 16c4-8 7 2 10-5s4-3 6-4' stroke='white' stroke-width='2.2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0a0d13;
+    --panel: #10151e;
+    --panel-2: #151b26;
+    --line: #1f2733;
+    --line-2: #2a3442;
+    --text: #e6edf3;
+    --muted: #8b98a9;
+    --faint: #5b6778;
+    --accent: #7aa2ff;
+    --ok: #3dd68c;
+    --bad: #ff5c7a;
+    --field: #0d1219;
+    --radius: 12px;
+    font-family: ui-sans-serif, -apple-system, "Segoe UI", Inter, Roboto, Ubuntu, "Helvetica Neue", Arial, sans-serif;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    display: grid; grid-template-rows: auto 1fr; overflow: hidden;
+    font-size: 14px; -webkit-font-smoothing: antialiased;
+  }
+  .num { font-variant-numeric: tabular-nums; }
+
+  header {
+    display: flex; align-items: center; gap: 16px;
+    padding: 14px 22px; border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .mark {
+    width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+    background: linear-gradient(135deg, #5b9bff 0%, #b48cff 100%);
+    box-shadow: 0 0 0 1px rgba(255,255,255,.08) inset, 0 6px 18px rgba(91,155,255,.25);
+  }
+  .brand h1 { font-size: 15px; font-weight: 650; margin: 0; letter-spacing: .1px; }
+  .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+  .spacer { flex: 1; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 11px;
+    border: 1px solid var(--line-2); border-radius: 999px; font-size: 12px; color: var(--muted);
+    background: var(--panel);
+  }
+  .chip b { color: var(--text); font-weight: 600; }
+  header { position: relative; }
+  .model-btn { font-size: 12px; color: var(--muted); padding: 6px 11px; border-radius: 999px;
+    border: 1px solid var(--line-2); background: var(--panel); gap: 8px; }
+  .model-btn b { color: var(--text); font-weight: 600; }
+  .model-btn svg { opacity: .6; }
+  .model-btn:disabled { opacity: .55; }
+  .models {
+    position: absolute; top: calc(100% + 8px); right: 22px; z-index: 30; width: 430px;
+    max-height: min(72vh, 640px); display: flex; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px;
+    box-shadow: 0 24px 60px rgba(0,0,0,.55); transition: opacity .15s, transform .15s;
+  }
+  .models.hidden { transform: translateY(-6px); visibility: hidden; }
+  .models-head { display: flex; align-items: baseline; justify-content: space-between;
+    padding: 16px 18px 10px; }
+  .models-head h2 { margin: 0; font-size: 14px; font-weight: 650; }
+  .models-head span { font: 11px ui-monospace, Menlo, monospace; color: var(--faint);
+    margin-left: 16px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ckpt-list { overflow-y: auto; padding: 4px 10px 10px; }
+  .ckpt { width: 100%; justify-content: space-between; padding: 10px 12px; border-radius: 10px; }
+  .ckpt + .ckpt { margin-top: 2px; }
+  .ckpt b { font-weight: 600; }
+  .ckpt small { color: var(--faint); font-size: 11.5px; }
+  .ckpt.current { border-color: rgba(122,162,255,.35); background: rgba(122,162,255,.08); }
+  .models-foot { display: flex; gap: 6px; padding: 12px 14px 14px; border-top: 1px solid var(--line); }
+  .models-foot input { flex: 1; min-width: 0; font: 12px ui-monospace, Menlo, monospace;
+    color: var(--text); background: var(--bg); border: 1px solid var(--line-2);
+    border-radius: 8px; padding: 7px 10px; outline: none; }
+  .models-foot input:focus { border-color: var(--accent); }
+  .models-foot button { font-size: 12px; padding: 7px 12px; border-color: var(--line-2); }
+  .models-empty { padding: 18px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+  .models-empty code { font-family: ui-monospace, Menlo, monospace; color: var(--text); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
+  .dot.live { background: var(--ok); box-shadow: 0 0 0 4px rgba(61,214,140,.15); }
+
+  main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
+  .stage {
+    position: relative; min-width: 0; min-height: 0; padding: 18px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+  }
+  .field {
+    position: relative; width: 100%; height: 100%; flex: none;
+    border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden;
+    background: radial-gradient(1200px 500px at 30% 0%, #111a26 0%, var(--field) 60%);
+  }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  .field.drawing canvas { cursor: crosshair; }
+
+  .hud {
+    position: absolute; top: 14px; left: 14px; display: flex; gap: 8px; pointer-events: none;
+  }
+  .empty {
+    position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none;
+    text-align: center; color: var(--muted); transition: opacity .25s;
+  }
+  .empty h2 { margin: 0 0 6px; font-size: 18px; font-weight: 600; color: var(--text); }
+  .empty p { margin: 0; font-size: 13px; }
+  .hidden { opacity: 0; pointer-events: none !important; }
+
+  .toolbar {
+    display: flex; gap: 6px; padding: 6px; border-radius: 12px;
+    background: rgba(16,21,30,.82); border: 1px solid var(--line-2);
+    backdrop-filter: blur(10px); box-shadow: 0 10px 30px rgba(0,0,0,.35);
+    transition: opacity .2s, transform .2s;
+  }
+  .toolbar.hidden { transform: translateY(6px); visibility: hidden; }
+  button {
+    font: inherit; font-size: 13px; color: var(--text); background: transparent;
+    border: 1px solid transparent; border-radius: 8px; padding: 8px 14px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 8px; transition: background .15s, border-color .15s, opacity .15s;
+  }
+  button:hover { background: var(--panel-2); border-color: var(--line-2); }
+  button:disabled { opacity: .4; cursor: default; background: transparent; border-color: transparent; }
+  button.primary { background: var(--text); color: #0a0d13; font-weight: 600; padding: 8px 16px; }
+  button.primary:hover { background: #ffffff; }
+  button.primary:disabled { background: var(--text); }
+  kbd {
+    font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted);
+    border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 5px; padding: 1px 5px;
+  }
+  button.primary kbd { color: #3b4350; border-color: #c5ccd6; }
+
+  .controls { position: relative; display: grid; place-items: center; }
+  .exit {
+    position: absolute; font-size: 12px; color: var(--faint); padding: 6px 12px;
+    transition: opacity .2s, color .15s;
+  }
+  .exit:hover { color: var(--text); background: transparent; border-color: var(--line-2); }
+  .exit.hidden { visibility: hidden; }
+
+  aside {
+    border-left: 1px solid var(--line); background: var(--panel);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  section { padding: 18px 20px; border-bottom: 1px solid var(--line); }
+  section h3 {
+    margin: 0 0 12px; font-size: 11px; font-weight: 600; letter-spacing: .08em;
+    text-transform: uppercase; color: var(--faint);
+  }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .stat { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .stat span { display: block; font-size: 11px; color: var(--muted); }
+  .stat b { display: block; margin-top: 3px; font-size: 20px; font-weight: 600; }
+  .stat b small { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 2px; }
+  .robots { flex: 1; overflow-y: auto; padding-bottom: 8px; }
+  .robots::-webkit-scrollbar { width: 8px; }
+  .robots::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 8px; }
+  .robot {
+    display: grid; grid-template-columns: 14px 1fr auto; gap: 4px 10px; align-items: center;
+    padding: 9px 10px; margin: 0 -10px; border-radius: 9px; cursor: default;
+  }
+  .robot:hover { background: var(--panel-2); }
+  .swatch { width: 10px; height: 10px; border-radius: 50%; }
+  .robot .name { font-weight: 550; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; color: var(--muted); background: var(--panel-2); border: 1px solid var(--line-2); }
+  .pill.running { color: var(--accent); border-color: rgba(122,162,255,.35); }
+  .pill.finished { color: var(--ok); border-color: rgba(61,214,140,.35); }
+  .pill.collided, .pill.left { color: var(--bad); border-color: rgba(255,92,122,.35); }
+  .bar { grid-column: 2 / 4; display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--muted); }
+  .track { flex: 1; height: 4px; border-radius: 4px; background: var(--line); overflow: hidden; }
+  .fill { height: 100%; border-radius: 4px; transition: width .2s linear; }
+  .muted { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 0; }
+  .keys { display: grid; grid-template-columns: auto 1fr; gap: 7px 12px; font-size: 12px; color: var(--muted); align-items: center; }
+  .keys kbd { justify-self: start; }
+
+  .toast {
+    position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 12px); opacity: 0;
+    background: var(--panel-2); border: 1px solid var(--line-2); color: var(--text);
+    padding: 10px 14px; border-radius: 10px; font-size: 13px; transition: all .2s; pointer-events: none;
+    box-shadow: 0 10px 30px rgba(0,0,0,.4);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  @media (max-width: 900px) {
+    html, body { height: auto; }
+    body { overflow: auto; grid-template-rows: auto auto; }
+    main { grid-template-columns: 1fr; }
+    .stage { padding: 12px; justify-content: flex-start; }
+    aside { border-left: 0; border-top: 1px solid var(--line); }
+    .robots { flex: none; overflow: visible; }
+    .keys-section { display: none; }
+    header { padding: 12px 16px; flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="mark" aria-hidden="true">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M3 17c4-9 8 3 12-6s4-3 6-4"/><circle cx="3" cy="17" r="1.5" fill="#fff"/></svg>
+    </div>
+    <div>
+      <h1>Line Validator</h1>
+      <p>In-graph softmax · hard–soft attention · multi-robot line following</p>
+    </div>
+  </div>
+  <div class="spacer"></div>
+  <span class="chip"><span class="dot" id="liveDot"></span><span id="modeLabel">Editing</span></span>
+  <button class="model-btn" id="modelBtn" title="Choose a model">
+    Model <b id="modelName">—</b>
+    <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 3.5l3 3 3-3" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>
+  </button>
+  <span class="chip">Trained with <b id="trainedCount">—</b> robots</span>
+  <div class="models hidden" id="models" role="dialog" aria-label="Models">
+    <div class="models-head"><h2>Models</h2><span id="modelsFolder"></span></div>
+    <div class="ckpt-list" id="checkpointList"></div>
+    <form class="models-foot" id="pathForm">
+      <input id="pathInput" placeholder="…or a path to an actor .pth file" spellcheck="false" autocomplete="off">
+      <button type="submit">Load</button>
+    </form>
+  </div>
+</header>
+
+<main>
+  <div class="stage">
+    <div class="field drawing" id="field">
+      <canvas id="canvas"></canvas>
+      <div class="empty" id="empty">
+        <div><h2>Draw a path to add a robot</h2><p>Drag anywhere on the field, or press <kbd>R</kbd> for a random scene</p></div>
+      </div>
+    </div>
+    <div class="controls">
+    <button class="exit hidden" id="exitBtn" title="Exit run (Esc)">Exit run <kbd>Esc</kbd></button>
+    <div class="toolbar" id="toolbar">
+      <button id="randomBtn" title="Random curves (R)">Random <kbd>R</kbd></button>
+      <button id="undoBtn" title="Remove last path (Z)">Undo <kbd>Z</kbd></button>
+      <button id="clearBtn" title="Remove all paths (C)">Clear <kbd>C</kbd></button>
+      <button class="primary" id="runBtn" title="Run (Enter)">
+        <svg width="11" height="12" viewBox="0 0 11 12"><path d="M1 1l9 5-9 5z" fill="currentColor"/></svg>
+        Run <kbd>↵</kbd>
+      </button>
+    </div>
+    </div>
+  </div>
+
+  <aside>
+    <section>
+      <h3 id="statsTitle">Scene</h3>
+      <div class="stats">
+        <div class="stat"><span>Robots</span><b class="num" id="sRobots">0</b></div>
+        <div class="stat"><span>Time</span><b class="num" id="sTime">0.0<small>s</small></b></div>
+        <div class="stat"><span>Finished</span><b class="num" id="sFinished">—</b></div>
+        <div class="stat"><span>Collided</span><b class="num" id="sCollided">—</b></div>
+        <div class="stat"><span>Mean path error</span><b class="num" id="sError">—</b></div>
+        <div class="stat"><span>Links per robot</span><b class="num" id="sLinks">—</b></div>
+      </div>
+    </section>
+    <section class="robots" id="robotSection">
+      <h3>Robots</h3>
+      <div id="robotList"><p class="muted">Each path you draw becomes a robot. It starts at the filled dot and follows the line to the ring.</p></div>
+    </section>
+    <section class="keys-section">
+      <h3>Controls</h3>
+      <div class="keys">
+        <kbd>Drag</kbd><span>Add a robot</span>
+        <kbd>Right-click</kbd><span>Remove a path</span>
+        <kbd>R</kbd><span>Random scene, same robot count</span>
+        <kbd>Enter</kbd><span>Run</span>
+        <kbd>Esc</kbd><span>Exit run</span>
+      </div>
+    </section>
+  </aside>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const PALETTE = ["#5b9bff", "#ff8a4c", "#3dd68c", "#ff5c7a", "#b48cff",
+                 "#f5c451", "#4fd1c5", "#ff7edb", "#a3e635", "#94a3b8"];
+const color = i => PALETTE[i % PALETTE.length];
+const $ = id => document.getElementById(id);
+const FRAME_MS = 33;          // About 30 simulation steps per second.
+const DELETE_PX = 14;
+
+const state = {
+  config: null,
+  paths: [],                  // {waypoints, samples}
+  stroke: null,
+  run: null,                  // {frame, trails, summary}
+  summary: null,
+  hover: -1,
+  busy: false,
+};
+
+// ------------------------------------------------------------------ server
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  return data;
+}
+
+let toastTimer;
+function toast(message) {
+  const el = $("toast");
+  el.textContent = message;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+// ------------------------------------------------------------------ geometry
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+let view = {scale: 1, ox: 0, oy: 0, dpr: 1};
+
+const PAD = 28;
+function fitField() {
+  if (!state.config) return;
+  const stage = document.querySelector(".stage"), style = getComputedStyle(stage);
+  const toolbar = document.querySelector(".controls").getBoundingClientRect().height + 14;
+  const width = stage.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const height = window.matchMedia("(max-width: 900px)").matches ? Infinity
+    : stage.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - toolbar;
+  const [x0, x1] = state.config.x_range, [y0, y1] = state.config.y_range;
+  const scale = Math.min((width - 2 * PAD) / (x1 - x0), (height - 2 * PAD) / (y1 - y0));
+  $("field").style.width = `${Math.floor(scale * (x1 - x0) + 2 * PAD)}px`;
+  $("field").style.height = `${Math.floor(scale * (y1 - y0) + 2 * PAD)}px`;
+}
+
+function resize() {
+  fitField();
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  if (!state.config) return;
+  const [x0, x1] = state.config.x_range, [y0, y1] = state.config.y_range;
+  const scale = Math.min((rect.width - 2 * PAD) / (x1 - x0), (rect.height - 2 * PAD) / (y1 - y0));
+  view = {scale, dpr,
+          ox: (rect.width - scale * (x1 - x0)) / 2 - scale * x0,
+          oy: (rect.height + scale * (y1 - y0)) / 2 + scale * y0};
+}
+const toPx = ([x, y]) => [view.ox + x * view.scale, view.oy - y * view.scale];
+const toWorld = (px, py) => [(px - view.ox) / view.scale, (view.oy - py) / view.scale];
+function eventWorld(event) {
+  const rect = canvas.getBoundingClientRect();
+  return toWorld(event.clientX - rect.left, event.clientY - rect.top);
+}
+function hexAlpha(hex, alpha) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
+// ------------------------------------------------------------------ drawing
+function drawField() {
+  const c = state.config;
+  const [x0, x1] = c.x_range, [y0, y1] = c.y_range;
+  const [ax, ay] = toPx([x0, y1]), [bx, by] = toPx([x1, y0]);
+  ctx.fillStyle = "rgba(255,255,255,0.012)";
+  ctx.fillRect(ax, ay, bx - ax, by - ay);
+  for (let x = Math.ceil(x0); x <= x1; x++) line(x, y0, x, y1, x % 5 === 0);
+  for (let y = Math.ceil(y0); y <= y1; y++) line(x0, y, x1, y, y % 5 === 0);
+  ctx.strokeStyle = "#263142"; ctx.lineWidth = 1;
+  ctx.strokeRect(ax + 0.5, ay + 0.5, bx - ax - 1, by - ay - 1);
+  ctx.fillStyle = "#4a5668"; ctx.font = "10px ui-monospace, Menlo, monospace";
+  ctx.textAlign = "center";
+  for (let x = Math.ceil(x0 / 10) * 10; x <= x1; x += 10) ctx.fillText(`${x}`, toPx([x, y0])[0], by + 14);
+  ctx.textAlign = "right";
+  for (let y = Math.ceil(y0 / 10) * 10; y <= y1; y += 10) ctx.fillText(`${y}`, ax - 6, toPx([x0, y])[1] + 3);
+
+  function line(xa, ya, xb, yb, major) {
+    const [pa, qa] = toPx([xa, ya]), [pb, qb] = toPx([xb, yb]);
+    ctx.strokeStyle = major ? "rgba(140,160,190,0.10)" : "rgba(140,160,190,0.04)";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(Math.round(pa) + 0.5, Math.round(qa) + 0.5);
+    ctx.lineTo(Math.round(pb) + 0.5, Math.round(qb) + 0.5); ctx.stroke();
+  }
+}
+
+function polyline(points, style, width, alpha = 1, glow = 0) {
+  if (points.length < 2) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = style; ctx.lineWidth = width; ctx.lineJoin = "round"; ctx.lineCap = "round";
+  if (glow) { ctx.shadowColor = style; ctx.shadowBlur = glow; }
+  ctx.beginPath();
+  points.forEach((p, i) => { const [x, y] = toPx(p); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+  ctx.stroke();
+  ctx.restore();
+}
+
+function dim(i) { return state.hover >= 0 && state.hover !== i ? 0.25 : 1; }
+
+function drawPaths(running) {
+  state.paths.forEach((path, i) => {
+    const s = path.samples, a = dim(i);
+    polyline(s, color(i), running ? 1.5 : 2.5, (running ? 0.28 : 0.95) * a, running ? 0 : 10);
+    const [ex, ey] = toPx(s[s.length - 1]);
+    ctx.save(); ctx.globalAlpha = a;
+    ctx.strokeStyle = color(i); ctx.lineWidth = 2; ctx.fillStyle = "#0d1219";
+    ctx.beginPath(); ctx.arc(ex, ey, 5.5, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+    if (!running) {
+      const [sx, sy] = toPx(s[0]);
+      ctx.fillStyle = color(i);
+      ctx.beginPath(); ctx.arc(sx, sy, 5.5, 0, 2 * Math.PI); ctx.fill();
+    }
+    ctx.restore();
+  });
+}
+
+function drawLinks(frame) {
+  const poses = frame.poses, w = frame.weights;
+  for (let i = 0; i < poses.length; i++) {
+    for (let j = 0; j < poses.length; j++) {
+      const strength = i === j ? 0 : Math.min(1, Math.max(0, w[i][j]));
+      if (strength <= 0) continue;
+      const [sx, sy] = toPx(poses[j]), [rx, ry] = toPx(poses[i]);
+      const dx = rx - sx, dy = ry - sy, len = Math.hypot(dx, dy) || 1;
+      const cx = (sx + rx) / 2 - dy / len * len * 0.12, cy = (sy + ry) / 2 + dx / len * len * 0.12;
+      ctx.save();
+      const focused = state.hover < 0 || state.hover === i || state.hover === j;
+      ctx.globalAlpha = (0.18 + 0.7 * strength) * (focused ? 1 : 0.15);
+      ctx.strokeStyle = color(i); ctx.lineWidth = 0.8 + 3 * strength; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.quadraticCurveTo(cx, cy, rx, ry); ctx.stroke();
+      // Arrowhead at the receiver, along the curve's final tangent.
+      const ang = Math.atan2(ry - cy, rx - cx), back = 11;
+      const tx = rx - Math.cos(ang) * back, ty = ry - Math.sin(ang) * back;
+      ctx.fillStyle = color(i);
+      ctx.beginPath();
+      ctx.moveTo(tx + Math.cos(ang) * 6, ty + Math.sin(ang) * 6);
+      ctx.lineTo(tx + Math.cos(ang + 2.5) * 5, ty + Math.sin(ang + 2.5) * 5);
+      ctx.lineTo(tx + Math.cos(ang - 2.5) * 5, ty + Math.sin(ang - 2.5) * 5);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+}
+
+function drawRobots(frame) {
+  frame.poses.forEach((pose, i) => {
+    const [x, y] = toPx(pose), status = frame.status[i], a = dim(i);
+    ctx.save(); ctx.globalAlpha = a;
+    if (status === "running") {
+      ctx.shadowColor = color(i); ctx.shadowBlur = 16;
+      ctx.fillStyle = color(i);
+      ctx.beginPath(); ctx.arc(x, y, 7.5, 0, 2 * Math.PI); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = "#0a0d13"; ctx.lineWidth = 2; ctx.stroke();
+      ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(x, y);
+      ctx.lineTo(x + Math.cos(pose[2]) * 12, y - Math.sin(pose[2]) * 12); ctx.stroke();
+    } else if (status === "finished") {
+      ctx.strokeStyle = color(i); ctx.lineWidth = 2.5; ctx.fillStyle = "#0d1219";
+      ctx.beginPath(); ctx.arc(x, y, 8.5, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+      ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(x - 3.5, y); ctx.lineTo(x - 1, y + 3); ctx.lineTo(x + 4, y - 3); ctx.stroke();
+    } else {
+      ctx.fillStyle = hexAlpha("#ff5c7a", 0.18);
+      ctx.beginPath(); ctx.arc(x, y, 13, 0, 2 * Math.PI); ctx.fill();
+      ctx.fillStyle = color(i);
+      ctx.beginPath(); ctx.arc(x, y, 6, 0, 2 * Math.PI); ctx.fill();
+      ctx.strokeStyle = "#ff5c7a"; ctx.lineWidth = 2.5; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(x - 5, y - 5); ctx.lineTo(x + 5, y + 5);
+      ctx.moveTo(x + 5, y - 5); ctx.lineTo(x - 5, y + 5); ctx.stroke();
+    }
+    ctx.restore();
+  });
+}
+
+function render() {
+  const rect = canvas.getBoundingClientRect();
+  ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+  ctx.clearRect(0, 0, rect.width, rect.height);
+  if (state.config) {
+    drawField();
+    const run = state.run;
+    drawPaths(Boolean(run));
+    if (run && run.frame) {
+      run.trails.forEach((trail, i) => polyline(trail, color(i), 2.2, 0.9 * dim(i)));
+      drawLinks(run.frame);
+      drawRobots(run.frame);
+    }
+    if (state.stroke) polyline(state.stroke, color(state.paths.length), 2, 0.6);
+  }
+  requestAnimationFrame(render);
+}
+
+// ------------------------------------------------------------------ panel
+function fmt(value, digits = 2, unit = "") {
+  return value === null || value === undefined ? "—" : `${value.toFixed(digits)}${unit ? `<small>${unit}</small>` : ""}`;
+}
+
+function updatePanel() {
+  const run = state.run, frame = run && run.frame, summary = state.summary;
+  const n = state.paths.length;
+  $("sRobots").innerHTML = n > state.config.trained_robots
+    ? `${n}<small> \u00b7 trained on ${state.config.trained_robots}</small>` : `${n}`;
+  $("empty").classList.toggle("hidden", n > 0 || Boolean(run));
+
+  let time = null, finished = null, collided = null, error = null, links = null, rows = [];
+  if (frame) {
+    time = frame.time;
+    finished = frame.status.filter(s => s === "finished").length;
+    collided = frame.status.filter(s => s === "collided").length;
+    const active = frame.errors.filter((_, i) => frame.status[i] === "running");
+    error = active.length ? active.reduce((a, b) => a + b, 0) / active.length : null;
+    const open = frame.weights.map((row, i) => frame.status[i] === "running"
+      ? row.filter((v, j) => j !== i && v > 0).length : null).filter(v => v !== null);
+    links = open.length ? open.reduce((a, b) => a + b, 0) / open.length : null;
+    rows = frame.status.map((status, i) => ({status, progress: frame.progress[i],
+                                             detail: `${frame.errors[i].toFixed(2)} m off path`}));
+  } else if (summary && summary.robots.length === n) {
+    time = summary.time; finished = summary.finished; collided = summary.collisions;
+    error = summary.mean_error; links = summary.mean_links;
+    rows = summary.robots.map(r => ({status: r.status === "running" ? "unfinished" : r.status,
+                                     progress: r.progress,
+      detail: r.finish_time !== null ? `done in ${r.finish_time.toFixed(1)} s` : `${r.mean_error.toFixed(2)} m mean error`}));
+  }
+  $("sTime").innerHTML = fmt(time ?? 0, 1, "s");
+  $("sFinished").innerHTML = finished === null ? "—" : `${finished}<small>/ ${n}</small>`;
+  $("sCollided").innerHTML = collided === null ? "—" : `${collided}`;
+  $("sCollided").style.color = collided ? "var(--bad)" : "";
+  $("sError").innerHTML = fmt(error, 2, "m");
+  $("sLinks").innerHTML = fmt(links, 1);
+
+  updateRobotRows(rows);
+}
+
+let listKey = "";
+function buildRobotList() {
+  const list = $("robotList"), n = state.paths.length;
+  const key = state.paths.map(p => p.waypoints.length + ":" + p.waypoints[0]).join("|");
+  if (key === listKey) return;
+  listKey = key;
+  if (!n) {
+    list.innerHTML = `<p class="muted">Each path you draw becomes a robot. It starts at the filled dot and follows the line to the ring.</p>`;
+    return;
+  }
+  list.innerHTML = state.paths.map((path, i) => `<div class="robot" data-index="${i}">
+      <span class="swatch" style="background:${color(i)};box-shadow:0 0 10px ${hexAlpha(color(i), .6)}"></span>
+      <span class="name">Robot ${i + 1}</span>
+      <span class="pill"></span>
+      <div class="bar"><div class="track"><div class="fill" style="background:${color(i)}"></div></div>
+        <span class="num detail"></span></div>
+    </div>`).join("");
+}
+
+function updateRobotRows(rows) {
+  buildRobotList();
+  document.querySelectorAll("#robotList .robot").forEach((el, i) => {
+    const row = rows[i], status = row ? row.status : "ready";
+    const pill = el.querySelector(".pill");
+    pill.textContent = status;
+    pill.className = `pill ${status === "left world" ? "left" : status}`;
+    el.querySelector(".fill").style.width = `${row ? Math.round(row.progress * 100) : 0}%`;
+    el.querySelector(".detail").textContent = row ? row.detail
+      : `${pathLength(state.paths[i].samples).toFixed(0)} m path`;
+  });
+}
+
+function pathLength(samples) {
+  let total = 0;
+  for (let k = 1; k < samples.length; k++)
+    total += Math.hypot(samples[k][0] - samples[k - 1][0], samples[k][1] - samples[k - 1][1]);
+  return total;
+}
+
+function setMode() {
+  const running = Boolean(state.run);
+  $("toolbar").classList.toggle("hidden", running);
+  $("exitBtn").classList.toggle("hidden", !running);
+  $("field").classList.toggle("drawing", !running);
+  const done = running && state.run.frame && state.run.frame.done;
+  $("liveDot").classList.toggle("live", running && !done);
+  $("modeLabel").textContent = done ? "Done" : running ? "Running" : "Editing";
+  $("statsTitle").textContent = done ? "Run complete" : running ? "Live run"
+    : state.summary ? "Last run" : "Scene";
+  $("modelBtn").disabled = running;
+  if (running) $("modelBtn").title = "Exit the run to switch models"; else showModel();
+  $("runBtn").disabled = !state.paths.length || state.busy;
+  $("undoBtn").disabled = $("clearBtn").disabled = !state.paths.length;
+  updatePanel();
+}
+
+// ------------------------------------------------------------------ actions
+function edited() { state.summary = null; setMode(); }
+
+async function addStroke(stroke) {
+  try {
+    const path = await api("/api/path", {stroke});
+    if (state.paths.length >= state.config.max_robots) return toast(`Up to ${state.config.max_robots} robots`);
+    state.paths.push(path);
+    edited();
+  } catch (error) { toast(error.message); }
+}
+
+function removeNear(point) {
+  let best = -1, bestPx = Infinity;
+  const [px, py] = toPx(point);
+  state.paths.forEach((path, i) => path.samples.forEach(p => {
+    const [x, y] = toPx(p), d = Math.hypot(x - px, y - py);
+    if (d < bestPx) { bestPx = d; best = i; }
+  }));
+  if (best >= 0 && bestPx <= DELETE_PX) { state.paths.splice(best, 1); edited(); }
+}
+
+async function randomScene() {
+  if (state.run || state.busy) return;
+  try {
+    const {paths} = await api("/api/random", {count: state.paths.length || state.config.trained_robots});
+    state.paths = paths;
+    edited();
+  } catch (error) { toast(error.message); }
+}
+
+async function startRun() {
+  if (state.run || state.busy || !state.paths.length) return;
+  state.busy = true; setMode();
+  try {
+    const frame = await api("/api/run", {paths: state.paths.map(p => p.waypoints)});
+    state.run = {frame, trails: frame.poses.map(p => [[p[0], p[1]]]), token: {}};
+    state.summary = null;
+    setMode();
+    loop(state.run);
+  } catch (error) { toast(error.message); }
+  finally { state.busy = false; setMode(); }
+}
+
+async function loop(run) {
+  while (state.run === run) {
+    const started = performance.now();
+    try {
+      const frame = await api("/api/step", {steps: 1});
+      if (state.run !== run) return;
+      run.frame = frame;
+      frame.poses.forEach((p, i) => {
+        const trail = run.trails[i], last = trail[trail.length - 1];
+        if (Math.hypot(p[0] - last[0], p[1] - last[1]) > 0.05) trail.push([p[0], p[1]]);
+      });
+      updatePanel();
+      if (frame.done) return setMode();  // Every robot stopped: the clock stops too.
+    } catch (error) {
+      toast(error.message);
+      return stopRun();
+    }
+    const wait = FRAME_MS - (performance.now() - started);
+    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+  }
+}
+
+async function stopRun() {
+  if (!state.run) return;
+  state.run = null;
+  try { state.summary = (await api("/api/stop", {})).summary; }
+  catch (error) { toast(error.message); }
+  setMode();
+}
+
+// ------------------------------------------------------------------ models
+const escapeHtml = text => String(text ?? "").replace(/[&<>"']/g,
+  c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+
+function showModel() {
+  const current = state.config.current || {};
+  $("modelName").textContent = state.config.model;
+  $("modelBtn").title = current.path ? `${current.path}\n\nChoose a model` : "Choose a model";
+}
+
+async function openModels() {
+  if (state.run) return toast("Exit the run to switch models");
+  try {
+    renderModels(await api("/api/models"));
+    $("models").classList.remove("hidden");
+  } catch (error) { toast(error.message); }
+}
+const closeModels = () => $("models").classList.add("hidden");
+
+function renderModels({current, folder, checkpoints}) {
+  $("modelsFolder").textContent = folder.split("/").slice(-3).join("/");
+  $("modelsFolder").title = folder;
+  const list = $("checkpointList");
+  if (!checkpoints.length) {
+    list.innerHTML = `<div class="models-empty">No actor checkpoints in this folder yet.
+      Train a model, or load a file by path below.</div>`;
+    return;
+  }
+  list.innerHTML = checkpoints.map(c => {
+    const isCurrent = current.path === c.path;
+    const when = new Date(c.modified * 1000).toLocaleString([], {month: "short", day: "numeric",
+                                                               hour: "2-digit", minute: "2-digit"});
+    return `<button class="ckpt${isCurrent ? " current" : ""}" data-path="${escapeHtml(c.path)}"
+      title="${escapeHtml(c.path)}"><b>${escapeHtml(c.name)}</b><small>${when}</small></button>`;
+  }).join("");
+}
+
+async function loadModel(body, button) {
+  const buttons = document.querySelectorAll("#models button");
+  buttons.forEach(b => { b.dataset.wasDisabled = b.disabled; b.disabled = true; });
+  if (button) button.dataset.label = button.innerHTML, button.textContent = "Loading…";
+  try {
+    state.config = await api("/api/model", body);
+    state.summary = null;
+    showModel();
+    setMode();
+    closeModels();
+    toast(`Loaded ${state.config.model}`);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    buttons.forEach(b => { b.disabled = b.dataset.wasDisabled === "true"; });
+    if (button && button.dataset.label) button.innerHTML = button.dataset.label;
+  }
+}
+
+$("modelBtn").onclick = event => {
+  event.stopPropagation();
+  $("models").classList.contains("hidden") ? openModels() : closeModels();
+};
+$("checkpointList").addEventListener("click", event => {
+  const button = event.target.closest("button[data-path]");
+  if (button && !button.classList.contains("current")) loadModel({path: button.dataset.path}, button);
+});
+$("pathForm").addEventListener("submit", event => {
+  event.preventDefault();
+  const path = $("pathInput").value.trim();
+  if (path) loadModel({path}, event.submitter);
+});
+document.addEventListener("pointerdown", event => {
+  if (!event.target.closest("#models, #modelBtn")) closeModels();
+});
+
+// ------------------------------------------------------------------ input
+canvas.addEventListener("pointerdown", event => {
+  if (state.run || !state.config) return;
+  const point = eventWorld(event);
+  if (event.button === 2) return removeNear(point);
+  if (event.button !== 0) return;
+  canvas.setPointerCapture(event.pointerId);
+  state.stroke = [point];
+});
+canvas.addEventListener("pointermove", event => {
+  if (!state.stroke) return;
+  const point = eventWorld(event), last = state.stroke[state.stroke.length - 1];
+  if (Math.hypot(point[0] - last[0], point[1] - last[1]) >= 0.15) state.stroke.push(point);
+});
+canvas.addEventListener("pointerup", () => {
+  if (!state.stroke) return;
+  const stroke = state.stroke;
+  state.stroke = null;
+  addStroke(stroke);
+});
+canvas.addEventListener("contextmenu", event => event.preventDefault());
+
+$("robotList").addEventListener("mouseover", event => {
+  const row = event.target.closest(".robot");
+  state.hover = row ? Number(row.dataset.index) : -1;
+});
+$("robotList").addEventListener("mouseleave", () => { state.hover = -1; });
+
+$("runBtn").onclick = startRun;
+$("exitBtn").onclick = stopRun;
+$("randomBtn").onclick = randomScene;
+$("undoBtn").onclick = () => { state.paths.pop(); edited(); };
+$("clearBtn").onclick = () => { state.paths = []; edited(); };
+
+document.addEventListener("keydown", event => {
+  if (event.metaKey || event.altKey || event.repeat) return;
+  const key = event.key.toLowerCase();
+  if (!$("models").classList.contains("hidden")) { if (key === "escape") closeModels(); return; }
+  if (event.target.closest("input, textarea")) return;
+  if (state.run) { if (key === "escape") stopRun(); return; }
+  if (key === "enter") startRun();
+  else if (key === "r" && !event.ctrlKey) randomScene();
+  else if (key === "z" && state.paths.length) { state.paths.pop(); edited(); }
+  else if (key === "c" && !event.ctrlKey && state.paths.length) { state.paths = []; edited(); }
+});
+window.addEventListener("beforeunload", () => {
+  if (state.run) navigator.sendBeacon("/api/stop", new Blob(["{}"], {type: "application/json"}));
+});
+
+new ResizeObserver(resize).observe(document.querySelector(".stage"));
+
+(async function init() {
+  state.config = await api("/api/config");
+  showModel();
+  $("trainedCount").textContent = state.config.trained_robots;
+  resize();
+  setMode();
+  requestAnimationFrame(render);
+})().catch(error => toast(`Could not reach the validator server: ${error.message}`));
+</script>
+</body>
+</html>
