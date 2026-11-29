@@ -2,8 +2,9 @@
 
 Observations are [position(2), heading(2), local trajectory state, target(2)].
 The local state starts with distance, bearing cos/sin and physical linear/angular
-velocity. Selection needs basic peer metadata; target payloads are read only for
-selected edges. Discrete selection is trained by a score-function loss in TD3.
+velocity. Selection needs basic peer metadata; action computation reads target
+payloads only for selected edges. TD3 also uses a detached, full-peer teacher
+during actor updates to discourage low-attention connections with auxiliary BCE.
 """
 from dataclasses import dataclass
 
@@ -145,6 +146,18 @@ class Attention(nn.Module):
 
     def decode(self, features):
         return F.leaky_relu(self.decode_2(F.leaky_relu(self.decode_1(features))))
+
+    @torch.no_grad()
+    def full_attention_weights(self, observation):
+        """Training-only teacher over all peers, independent of sampled gates."""
+        observation = batched_observation(observation)
+        batch, count, _ = observation.shape
+        nodes = self.encode_agent_features(observation[..., 4:-2])
+        peers = (~torch.eye(count, dtype=torch.bool, device=observation.device)).expand(batch, -1, -1)
+        indices, edges = graph_indices(peers)
+        attributes = selected_edge_features(observation, hard_edge_features(observation), indices)
+        _, weights = self.message_graph(nodes.reshape(batch * count, -1), edges, attributes)
+        return weights.new_zeros((batch, count, count)).index_put(indices, weights)
 
     def forward(self, observation, sampling_mode=None, adjacency=None):
         observation = batched_observation(observation)

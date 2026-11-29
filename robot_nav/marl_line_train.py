@@ -1,5 +1,6 @@
 """Train a five-agent trajectory policy and communication graph in one run."""
 import argparse
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -51,7 +52,7 @@ def evaluate(model, epoch, sim, eval_episodes=10, max_steps=600,
     rewards_total = 0.0
     collisions = departures = truncations = 0
     tracking, progress, completion = [], [], []
-    densities, degrees, isolated, multiple, switching, entropies = [], [], [], [], [], []
+    densities, probabilities, degrees, isolated, multiple, switching, entropies = [], [], [], [], [], [], []
     try:
         for episode in range(eval_episodes):
             np.random.seed(seed + episode)
@@ -68,6 +69,7 @@ def evaluate(model, epoch, sim, eval_episodes=10, max_steps=600,
                 degree = adjacency.sum(-1)
                 peers = max(sim.num_robots * (sim.num_robots - 1), 1)
                 densities.append(float(adjacency.sum() / peers))
+                probabilities.append(float(graph.expected_density.mean()))
                 degrees.append(float(degree.mean()))
                 isolated.append(float((degree == 0).mean()))
                 multiple.append(float((degree >= 2).mean()))
@@ -101,6 +103,7 @@ def evaluate(model, epoch, sim, eval_episodes=10, max_steps=600,
         "mean_progress": float(np.mean(progress)),
         "agent_completion_rate": float(np.mean(completion)),
         "edge_density": float(np.mean(densities)),
+        "mean_connection_probability": float(np.mean(probabilities)),
         "neighbors_per_agent": float(np.mean(degrees)),
         "isolated_fraction": float(np.mean(isolated)),
         "multiple_neighbor_fraction": float(np.mean(multiple)),
@@ -114,6 +117,7 @@ def evaluate(model, epoch, sim, eval_episodes=10, max_steps=600,
           f"collision rate {metrics['collision_rate']:.1%}, "
           f"tracking RMSE {metrics['tracking_rmse']:.3f}, "
           f"edges {metrics['edge_density']:.1%}, "
+           f"mean p {metrics['mean_connection_probability']:.1%}, "
           f"multiple neighbors {metrics['multiple_neighbor_fraction']:.1%}")
     return metrics
 
@@ -140,6 +144,10 @@ def arguments(args=None):
     parser.add_argument("--embedding-dim", type=int, default=256)
     parser.add_argument("--communication-weight", type=float, default=0.01)
     parser.add_argument("--communication-warmup", type=int, default=10000)
+    parser.add_argument("--drop-bce-weight", type=float, default=None,
+                        help="IGA drop-only BCE weight (new runs: 0.01; explicit values override resume)")
+    parser.add_argument("--drop-bce-margin", type=float, default=None,
+                        help="tolerated relative deficit below mean attention (new runs: 0.25; range 0..1)")
     parser.add_argument("--entropy-weight", type=float, default=0.01)
     parser.add_argument("--final-entropy-weight", type=float, default=0.0001)
     parser.add_argument("--entropy-decay-steps", type=int, default=10000)
@@ -167,13 +175,23 @@ def arguments(args=None):
     return config
 
 
+def default_model_name(config, num_robots, training_config):
+    auxiliary = ("-drop-bce" if config.attention == "iga" and config.graph_mode == "learned"
+                 and training_config.drop_bce_weight > 0 else "")
+    return f"{config.attention}-line-{num_robots}-{config.graph_mode}{auxiliary}-seed{config.seed}"
+
+
 def main(args=None):
     config = arguments(args)
+    actor_overrides = {key: getattr(config, key) for key in (
+        "drop_bce_weight", "drop_bce_margin")
+                       if getattr(config, key) is not None}
     training_config = TrainingConfig(
         communication_weight=config.communication_weight,
         communication_warmup=config.communication_warmup,
         entropy_weight=config.entropy_weight, final_entropy_weight=config.final_entropy_weight,
-        entropy_decay_steps=config.entropy_decay_steps, policy_freq=config.policy_freq)
+        entropy_decay_steps=config.entropy_decay_steps, policy_freq=config.policy_freq,
+        **actor_overrides)
     random.seed(config.seed)
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
@@ -183,7 +201,7 @@ def main(args=None):
     sim = MARL_LINE_SIM(world_file=config.world, disable_plotting=config.headless)
     model = None
     try:
-        name = config.model_name or f"{config.attention}-line-{sim.num_robots}-{config.graph_mode}-seed{config.seed}"
+        name = config.model_name or default_model_name(config, sim.num_robots, training_config)
         model = TD3(sim.state_dim, 2, 1, device, sim.num_robots, attention=config.attention,
                     graph_mode=config.graph_mode, model_name=name, save_directory=config.save_directory,
                     training_config=training_config, embedding_dim=config.embedding_dim,
@@ -205,6 +223,9 @@ def main(args=None):
             epoch, episode = extra.get("epoch", 0), extra.get("episode", 0)
             if not config.eval_only and extra.get("run_config") != run_config:
                 raise ValueError("Resume requires matching scene and rollout settings")
+            model.training_config = replace(model.training_config, **actor_overrides)
+            name = config.model_name or default_model_name(config, sim.num_robots, model.training_config)
+            model.model_name = name
         def evaluate_epoch():
             metrics = evaluate(model, epoch, sim, config.eval_episodes, config.max_steps,
                                config.eval_scenarios, config.eval_seed, config.eval_edge_ablation)
@@ -214,6 +235,8 @@ def main(args=None):
                               graph_mode=config.graph_mode, agents=sim.num_robots,
                               gradient_steps=model.gradient_steps, metrics=metrics,
                               communication_weight=model.training_config.communication_weight,
+                              drop_bce_weight=model.training_config.drop_bce_weight,
+                              drop_bce_margin=model.training_config.drop_bce_margin,
                               edge_ablation=config.eval_edge_ablation,
                               eval_seed=config.eval_seed, scenarios=config.eval_scenarios)
                 with config.metrics_file.open("a") as stream:

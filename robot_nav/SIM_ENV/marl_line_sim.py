@@ -58,8 +58,10 @@ class MARL_LINE_SIM:
         paths[:, :, 0] = xs
         paths[:, :, 1] = lanes[:, None]
         if scenario == "merging":
-            blend = np.sin(np.linspace(0, np.pi, len(xs))) ** 2
-            paths[:, :, 1] += (corridor - lanes)[:, None] * blend
+            # Merge through a narrow corridor, then exit in reversed lane order.
+            phase = np.linspace(0, np.pi, len(xs))
+            paths[:, :, 1] = (center + (lanes - center)[:, None] * np.cos(phase) ** 3
+                              + height / 6 * np.sin(2 * phase))
         elif scenario == "overtaking":
             # Stagger starts along a narrow shared corridor; path curvature
             # creates different travel times and opportunities to pass/yield.

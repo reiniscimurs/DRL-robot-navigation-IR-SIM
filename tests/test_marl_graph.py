@@ -7,7 +7,9 @@ import torch
 
 from robot_nav.models.MARL.Attention.iga import Attention, GoalAttentionLayer
 from robot_nav.models.MARL.Attention.g2anet import G2ANet
-from robot_nav.models.MARL.marlTD3.marlTD3 import Actor, Critic, selector_loss
+from robot_nav.models.MARL.marlTD3.marlTD3 import (
+    Actor, Critic, drop_only_bce_loss, selector_loss,
+)
 
 
 def test_training_graph_is_binary_and_softmax_has_multiple_neighbors():
@@ -123,6 +125,87 @@ def test_connection_cost_reduces_open_probability():
     graph.expected_density.mean().backward()
     gradient = attention.hard_encoding.bias.grad
     assert gradient[1] > 0 > gradient[0]
+
+
+@pytest.mark.parametrize("weights,drop", [
+    ([.25, .25, .25, .25], [False, False, False, False]),
+    ([.70, .20, .08, .02], [False, False, True, True]),
+    ([.27, .26, .24, .23], [False, False, False, False]),
+    ([.625, .1875, .125, .0625], [False, False, True, True]),
+])
+def test_drop_bce_only_pushes_flagged_peer_logits_down(weights, drop):
+    teacher = torch.full((1, 5, 5), .25)
+    teacher.diagonal(dim1=1, dim2=2).zero_()
+    teacher[0, 0, 1:] = torch.tensor(weights)
+    teacher.requires_grad_(True)
+    # Saturated open logits must still get a finite, nonvanishing correction.
+    logits = torch.full((1, 5, 5), 100., requires_grad=True)
+    loss, mask = drop_only_bce_loss(logits, teacher, margin=.25)
+    expected = torch.zeros_like(mask)
+    expected[0, 0, 1:] = torch.tensor(drop)
+    assert torch.equal(mask, expected)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert teacher.grad is None
+    torch.testing.assert_close(logits.grad[~mask], torch.zeros_like(logits.grad[~mask]))
+    torch.testing.assert_close(logits.grad[mask], torch.full_like(logits.grad[mask], 1 / 20))
+    # The auxiliary coefficient has the same scale across replay batch sizes.
+    repeated, _ = drop_only_bce_loss(logits.detach().repeat(3, 1, 1), teacher.repeat(3, 1, 1), .25)
+    torch.testing.assert_close(repeated, loss.detach())
+
+
+@pytest.mark.parametrize("count", [1, 2, 5])
+def test_drop_bce_uniform_teacher_has_zero_loss_and_gradients(count):
+    teacher = (~torch.eye(count, dtype=torch.bool)).float().unsqueeze(0) / max(count - 1, 1)
+    logits = torch.randn_like(teacher, requires_grad=True)
+    loss, mask = drop_only_bce_loss(logits, teacher, .25)
+    assert loss.item() == 0
+    assert not mask.any()
+    loss.backward()
+    torch.testing.assert_close(logits.grad, torch.zeros_like(logits))
+
+
+def test_drop_bce_reaches_closed_selector_without_training_soft_attention():
+    torch.manual_seed(21)
+    actor = Actor(2, 16, "iga")
+    output = actor(torch.randn(1, 5, 11), adjacency=torch.zeros(1, 5, 5))
+    teacher = torch.full((1, 5, 5), .25)
+    teacher.diagonal(dim1=1, dim2=2).zero_()
+    teacher[0, 0, 1:] = torch.tensor([.70, .20, .08, .02])
+    loss, _ = drop_only_bce_loss(output.graph.logits, teacher, .25)
+    loss.backward()
+    gradient = actor.attention.hard_encoding.bias.grad
+    assert gradient[1] > 0 > gradient[0]
+    assert not output.graph.gates.any()
+    assert all(p.grad is None for p in actor.attention.message_graph.parameters())
+    assert all(p.grad is None for p in actor.policy_head.parameters())
+
+
+def test_full_teacher_is_detached_and_preserves_sparse_actions_and_rng():
+    torch.manual_seed(23)
+    actor = Actor(2, 16, "iga", local_state_dim=12)
+    state = torch.randn(2, 5, 18, requires_grad=True)
+    adjacency = torch.zeros(2, 5, 5)
+    adjacency[:, 0, 1] = 1
+    original = actor(state, adjacency=adjacency)
+    received = []
+    hook = actor.attention.message_graph.register_forward_pre_hook(
+        lambda module, args: received.append((torch.is_grad_enabled(), args[1].shape[1])))
+    before_rng = torch.get_rng_state().clone()
+    try:
+        teacher = actor.attention.full_attention_weights(state)
+    finally:
+        hook.remove()
+    assert received == [(False, 40)]  # all 20 peers in each of two independent scenes
+    assert not teacher.requires_grad
+    assert not teacher.diagonal(dim1=1, dim2=2).any()
+    torch.testing.assert_close(teacher.sum(-1), torch.ones(2, 5))
+    torch.testing.assert_close(torch.get_rng_state(), before_rng)
+    torch.testing.assert_close(teacher, actor(state, sampling_mode="full").graph.weights)
+    after = actor(state, adjacency=adjacency)
+    torch.testing.assert_close(after.actions, original.actions)
+    torch.testing.assert_close(after.graph.weights, original.graph.weights)
+    assert not after.graph.weights[adjacency == 0].any()
 
 
 @pytest.mark.parametrize("count", [1, 3, 5])

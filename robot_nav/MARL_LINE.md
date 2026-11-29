@@ -41,9 +41,10 @@ and opacity reflect the actual weights.
 
 ## One continuous training procedure
 
-There are no connection labels, BCE objectives, supervised pretraining, forced
-connections or separate training phases. All learned components update during
-the same run after initial replay collection.
+There are no externally supplied connection labels, supervised pretraining,
+forced connections or separate training phases. All learned components update
+during the same run after initial replay collection. Learned IGA also uses a
+drop-only auxiliary BCE whose targets come from its current soft attention.
 
 * Two independent, training-only graph critics use every peer's state and joint
   actions. Their only loss is the twin TD error. Their graph is independent of
@@ -51,12 +52,32 @@ the same run after initial replay collection.
 * The continuous actor gradient through Q trains the local encoder, selected-edge
   features, soft attention and action decoder.
 * A score-function gradient trains the binary selector:
-  -stop_gradient(mean_agent_Q - baseline(state)) * log P(graph | state).
-  Joint log probability includes both open and closed decisions. The state-only
-  baseline is permutation invariant and trained against detached mean Q.
+  -stop_gradient(mean_agent_Q - baseline) * log P(graph | state).
+  Each replay state supplies one sampled graph. The learned state baseline
+  predicts its detached mean-agent Q. Joint log probability includes both
+  open and closed decisions.
 * Actor regularization adds communication_weight * mean_peer_probability and
   subtracts entropy_weight * mean_binary_entropy. Costs exclude self-edges and
   are zero for a single robot. Soft attention entropy is logged, not optimized.
+* On each delayed IGA actor update, a detached teacher computes soft attention
+  over all candidate peers. A connection is flagged for dropping when its weight
+  is strictly below (1 - drop_bce_margin) / (N - 1). BCE with target zero applies
+  only to flagged selector logits; unflagged edges get no auxiliary gradient.
+  The BCE sum is divided by the number of candidate peer edges in the batch,
+  then multiplied by drop_bce_weight. No positive connection labels are created.
+
+With five robots and the default margin 0.25, the cutoff is 0.1875. Weights
+[0.70, 0.20, 0.08, 0.02] flag only the last two peers. Uniform weights
+[0.25, 0.25, 0.25, 0.25] produce zero auxiliary loss. All edges, including
+unflagged ones, still incur the general connection cost. Empty neighborhoods
+remain possible. Low attention is a heuristic teaching signal, not proof that
+an edge is unnecessary; navigation and edge-removal evaluation remain essential.
+
+The teacher reads all peer targets from centralized replay under no_grad. It
+does not sample gates or produce executed actions. The action pass still builds
+the actual sparse graph and normalizes only over selected incoming edges.
+The teacher never runs during rollout, target-action computation or evaluation.
+Fixed-graph and G2ANet comparisons skip this IGA-specific auxiliary loss.
 
 The score-function estimator avoids differentiating through deleted edges. It
 can have substantial variance; critic accuracy and baseline quality matter.
@@ -69,6 +90,20 @@ CLI options expose both weights and schedules; TrainingConfig also controls
 the usual TD3 settings. A zero communication warmup applies full cost immediately;
 zero entropy decay steps keeps the initial entropy coefficient constant.
 
+For a first tuning comparison, hold margin and communication cost fixed and try
+--drop-bce-weight 0.03 alongside 0.01 with matched seeds. Compare flagged-edge
+probability, evaluation edge density, collisions and completion. If few peers
+are flagged, lowering the margin expands the set eligible for the penalty.
+
+The default auxiliary coefficient is --drop-bce-weight 0.01. Set it to zero
+to disable the loss and its teacher pass. --drop-bce-margin 0.25 tolerates a
+25% deficit below mean peer attention; larger margins flag fewer edges. Its
+valid range is [0, 1]. These are experimental defaults requiring validation.
+TensorBoard logs train/drop_bce_loss (unweighted), train/drop_bce_weight (effective)
+and train/drop_target_fraction (fraction of candidate peer edges flagged).
+train/drop_flagged_probability reports their mean connection probability (zero
+when no edge is flagged).
+
 Rollout and actor-update graphs are sampled. Target actor graphs are independently
 sampled under no_grad. Evaluation thresholds at probability > 0.5 and adds no
 action noise. Sampling modes are explicit. Delayed updates use the global critic
@@ -77,7 +112,10 @@ update counter across train calls and resumes.
 ## Scene distribution and rewards
 
 --scenario mixed samples configured crossings, separated paths, merging and
-overtaking corridors throughout training. Interior waypoints and initial poses
+overtaking corridors throughout training. Configured routes weave across several
+lanes. Merging routes bend through a common corridor and finish in reverse
+lane order, so every pair must pass across the other’s route in the default world.
+Interior waypoints and initial poses
 also vary. Individual families can be selected with --scenario.
 
 The task reward remains:
@@ -94,26 +132,27 @@ fraction of agents actually at their endpoint when the scene ends.
 
 ## Checkpoints and evaluation
 
-New runs use names such as iga-line-5-learned-seed0. They do not overwrite the
-old IGA-line weights. A versioned *_training.pth snapshot contains actor and
+New learned IGA runs use names such as iga-line-5-learned-drop-bce-seed0.
+Use --model-name to distinguish tuning runs. A versioned snapshot contains actor and
 critic targets, all optimizers, the learned baseline, schedule settings and
 counters, replay, RNG state and epoch-boundary trainer state.
 
     poetry run python -m robot_nav.marl_line_train --headless --seed 0 \
-      --resume robot_nav/models/MARL/marlTD3/checkpoint/iga-line-5-learned-seed0_training.pth \
+      --resume robot_nav/models/MARL/marlTD3/checkpoint/iga-line-5-learned-drop-bce-seed0_training.pth \
       --epochs 120
 
 Resume with matching architecture, seed, world and rollout/update settings.
-Training schedules come from the checkpoint. Legacy weight-only checkpoints
-are incompatible with the new critic and normalized feature contract.
-Snapshots resume at epoch boundaries; simulator state partway through an episode
-is not stored. CUDA execution may still have nondeterministic kernels.
+New runs use version 5 checkpoints. Resume restores training settings. Explicit
+--drop-bce-weight and --drop-bce-margin override their saved values.
+Snapshots resume at epoch boundaries. CUDA execution may still have nondeterministic kernels.
 
 Held-out evaluation cycles through scene families using fixed separate seeds.
 It restores training RNG state afterward. TensorBoard logs tracking RMSE,
 collisions, progress, completion, edge density, neighbors per agent, isolation,
 multiple-neighbor fraction, edge switching and soft entropy. Pass
 --metrics-file results/run.jsonl to append machine-readable epoch summaries.
+Evaluation also prints/logs mean connection probability alongside thresholded
+edge density: 100% selected edges can occur with probabilities only just above 0.5.
 
 Evaluate a checkpoint with --resume ... --eval-only. Use
 --eval-edge-ablation weakest, strongest, or all to remove selected edges
@@ -127,8 +166,10 @@ evaluation seeds and scenarios:
 
 | Setting | CLI options |
 | --- | --- |
-| Learned sparse IGA | --attention iga --graph-mode learned |
-| Learned IGA without cost | --attention iga --graph-mode learned --communication-weight 0 |
+| IGA with connection cost and auxiliary BCE | --attention iga --graph-mode learned |
+| IGA without auxiliary BCE | --attention iga --graph-mode learned --drop-bce-weight 0 |
+| IGA with auxiliary BCE, without connection cost | --attention iga --graph-mode learned --communication-weight 0 |
+| IGA without either sparsity penalty | --attention iga --graph-mode learned --communication-weight 0 --drop-bce-weight 0 |
 | Fully connected | --attention iga --graph-mode full |
 | Local-only control | --attention iga --graph-mode none |
 | G2ANet comparison | --attention g2anet --graph-mode learned |

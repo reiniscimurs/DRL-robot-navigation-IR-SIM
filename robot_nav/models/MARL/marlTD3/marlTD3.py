@@ -27,6 +27,8 @@ class TrainingConfig:
     policy_freq: int = 2
     communication_weight: float = 0.01
     communication_warmup: int = 10000
+    drop_bce_weight: float = 0.01
+    drop_bce_margin: float = 0.25
     entropy_weight: float = 0.01
     final_entropy_weight: float = 0.0001
     entropy_decay_steps: int = 10000
@@ -38,6 +40,8 @@ class TrainingConfig:
                 raise ValueError(f"{name} must be finite and nonnegative")
         if not 0 <= self.discount <= 1 or not 0 < self.tau <= 1:
             raise ValueError("discount must be in [0,1] and tau in (0,1]")
+        if not 0 <= self.drop_bce_margin <= 1:
+            raise ValueError("drop_bce_margin must be in [0,1]")
         for name in ("policy_freq", "communication_warmup", "entropy_decay_steps"):
             if not isinstance(getattr(self, name), int):
                 raise ValueError(f"{name} must be an integer")
@@ -133,6 +137,21 @@ def selector_loss(graph, scene_q, baseline):
     return -(advantage * graph.log_prob).mean()
 
 
+def drop_only_bce_loss(logits, teacher_weights, margin):
+    """Penalize below-mean peers; all other logits receive no auxiliary gradient.
+
+    A margin of 0.25 tolerates weights down to 75% of the peer mean. Average
+    over all candidate peer edges, so fewer confident targets mean less pressure.
+    """
+    batch, count, _ = logits.shape
+    peers = (~torch.eye(count, dtype=torch.bool, device=logits.device)).expand_as(logits)
+    cutoff = (1 - margin) / max(count - 1, 1)
+    drop_mask = peers & (teacher_weights.detach() < cutoff)
+    flagged = logits[drop_mask]
+    loss = F.binary_cross_entropy_with_logits(flagged, torch.zeros_like(flagged), reduction="sum")
+    return loss / max(batch * count * (count - 1), 1), drop_mask
+
+
 def rng_state():
     numpy_state = np.random.get_state()
     return {
@@ -155,7 +174,7 @@ def restore_rng_state(state):
 
 class TD3:
     """One continuous run: TD critics, continuous actor gradient and discrete graph gradient."""
-    CHECKPOINT_VERSION = 2
+    CHECKPOINT_VERSION = 5
 
     def __init__(
         self, state_dim, action_dim, max_action, device, num_robots,
@@ -226,6 +245,10 @@ class TD3:
         config = self.training_config
         if iterations == 0 or replay_buffer.size() == 0:
             return {}
+        # Fixed graphs and G2ANet do not use IGA's score estimator or auxiliary teacher.
+        learned_iga = (self.actor.graph_mode == "learned"
+                       and not self.actor.attention.relaxed_selection and self.num_robots > 1)
+        drop_weight = config.drop_bce_weight if learned_iga else 0.0
         totals = {}
 
         def record(**values):
@@ -272,8 +295,19 @@ class TD3:
                 baseline = self.baseline(state)
                 gate_loss = selector_loss(output.graph, scene_q, baseline)
                 policy_loss = -scene_q.mean()
+                drop_loss = scene_q.new_zeros(())
+                drop_fraction = scene_q.new_zeros(())
+                drop_probability = scene_q.new_zeros(())
+                if drop_weight > 0:
+                    teacher_weights = self.actor.attention.full_attention_weights(state)
+                    drop_loss, drop_mask = drop_only_bce_loss(
+                        output.graph.logits, teacher_weights, config.drop_bce_margin)
+                    drop_fraction = drop_mask.sum() / (batch * self.num_robots * (self.num_robots - 1))
+                    drop_probability = (output.graph.probabilities.detach()[drop_mask].sum()
+                                        / drop_mask.sum().clamp_min(1))
                 actor_loss = (policy_loss + gate_loss
                               + cost_weight * output.graph.expected_density.mean()
+                              + drop_weight * drop_loss
                               - entropy_weight * output.graph.selector_entropy.mean())
                 self.actor_optimizer.zero_grad(set_to_none=True)
                 actor_loss.backward()
@@ -295,6 +329,8 @@ class TD3:
             degree = (graph.gates.detach() > 0).sum(-1).float()
             record(actor_loss=actor_loss.detach(), policy_loss=policy_loss.detach(),
                    selector_loss=gate_loss.detach(), baseline_loss=baseline_loss.detach(),
+                   drop_bce_loss=drop_loss.detach(), drop_bce_weight=drop_weight,
+                   drop_target_fraction=drop_fraction, drop_flagged_probability=drop_probability,
                    advantage_std=(scene_q - baseline).detach().std(unbiased=False),
                    expected_density=graph.expected_density.detach().mean(),
                    active_edges=degree.sum(-1).mean(), isolated_fraction=(degree == 0).float().mean(),

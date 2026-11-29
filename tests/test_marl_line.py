@@ -10,7 +10,7 @@ from robot_nav.SIM_ENV.marl_line_sim import MARL_LINE_SIM
 
 
 def make_model(tmp_path, **kwargs):
-    return TD3(18, 2, 1, "cpu", kwargs.pop("num_robots", 5), attention="iga",
+    return TD3(18, 2, 1, "cpu", kwargs.pop("num_robots", 5), attention=kwargs.pop("attention", "iga"),
                embedding_dim=16, log_dir=tmp_path / "logs", save_directory=tmp_path, **kwargs)
 
 
@@ -146,7 +146,8 @@ def test_checkpoint_resume_reproduces_next_update_replay_and_randomness(tmp_path
     torch.manual_seed(3)
     np.random.seed(3)
     model = make_model(tmp_path, training_config=TrainingConfig(
-        communication_weight=0.2, communication_warmup=5, entropy_decay_steps=7))
+        communication_weight=0.2, communication_warmup=5, entropy_decay_steps=7,
+        drop_bce_weight=0.03, drop_bce_margin=0.4))
     replay = populated_replay()
     restored = None
     try:
@@ -176,6 +177,72 @@ def test_checkpoint_resume_reproduces_next_update_replay_and_randomness(tmp_path
             restored.writer.close()
 
 
+def test_drop_teacher_runs_only_on_actor_updates_with_connection_cost(tmp_path, monkeypatch):
+    torch.manual_seed(73)
+    model = make_model(tmp_path, training_config=TrainingConfig(
+        communication_weight=.2, communication_warmup=0, drop_bce_weight=.03))
+    replay = populated_replay()
+    calls = []
+    original_teacher = model.actor.attention.full_attention_weights
+
+    def teacher(state):
+        weights = original_teacher(state)
+        assert not weights.requires_grad
+        calls.append(state.shape[0])
+        weights[:] = .25
+        weights.diagonal(dim1=1, dim2=2).zero_()
+        weights[:, 0, 1:] = weights.new_tensor([.70, .20, .08, .02])
+        return weights
+
+    monkeypatch.setattr(model.actor.attention, "full_attention_weights", teacher)
+    try:
+        model.get_action(replay.buffer[0][0], False)
+        model.get_action(replay.buffer[0][0], True)
+        model.train(replay, 1, 3)
+        assert not calls  # neither rollout, evaluation, nor the critic target calls the teacher
+        metrics = model.train(replay, 1, 3)
+        assert calls == [3]
+        assert metrics["drop_bce_weight"] == .03
+        assert metrics["drop_target_fraction"] == pytest.approx(.1)
+        assert metrics["drop_bce_loss"] > 0
+        assert metrics["communication_weight"] == .2
+        expected = (metrics["policy_loss"] + metrics["selector_loss"]
+                    + .2 * metrics["expected_density"] + .03 * metrics["drop_bce_loss"]
+                    - metrics["entropy_weight"] * metrics["selector_entropy"])
+        assert metrics["actor_loss"] == pytest.approx(expected, abs=1e-5)
+    finally:
+        model.writer.close()
+
+
+@pytest.mark.parametrize("options", [
+    {"graph_mode": "full"}, {"graph_mode": "none"}, {"attention": "g2anet"},
+    {"num_robots": 1}, {"training_config": TrainingConfig(drop_bce_weight=0)},
+])
+def test_drop_teacher_is_skipped_when_inapplicable(tmp_path, monkeypatch, options):
+    model = make_model(tmp_path, **options)
+
+    def unexpected_teacher(state):
+        pytest.fail("An inactive auxiliary loss must not run the dense teacher")
+
+    monkeypatch.setattr(model.actor.attention, "full_attention_weights", unexpected_teacher)
+    try:
+        metrics = model.train(populated_replay(model.num_robots), 2, 3)
+        assert metrics["drop_bce_weight"] == 0
+        assert metrics["drop_bce_loss"] == 0
+        assert metrics["drop_target_fraction"] == 0
+    finally:
+        model.writer.close()
+
+
+@pytest.mark.parametrize("options", [
+    {"drop_bce_weight": -1}, {"drop_bce_weight": float("nan")},
+    {"drop_bce_margin": -0.1}, {"drop_bce_margin": 1.1},
+])
+def test_drop_bce_config_rejects_invalid_settings(options):
+    with pytest.raises(ValueError):
+        TrainingConfig(**options)
+
+
 def test_evaluation_preserves_rng_and_reports_tracking_and_graph_metrics(tmp_path):
     from robot_nav.marl_line_train import evaluate
 
@@ -192,6 +259,7 @@ def test_evaluation_preserves_rng_and_reports_tracking_and_graph_metrics(tmp_pat
         assert first == second
         assert first["truncation_rate"] == 1
         assert 0 <= first["edge_density"] <= 1
+        assert 0 <= first["mean_connection_probability"] <= 1
         assert 0 <= first["multiple_neighbor_fraction"] <= 1
         assert np.isfinite(first["tracking_rmse"])
         assert model.actor.training
@@ -253,8 +321,9 @@ def test_cli_runs_and_resumes_at_epoch_boundary(tmp_path):
             "--training-iterations", "2", "--batch-size", "2",
             "--eval-episodes", "1", "--embedding-dim", "8",
             "--save-directory", str(tmp_path), "--log-dir", str(tmp_path / "logs")]
-    path = main(args)
+    path = main(args + ["--drop-bce-weight", "0.03", "--drop-bce-margin", "0.4"])
     before = torch.load(path, weights_only=True)
+    assert "-drop-bce-" in path.name
     assert before["architecture"]["num_robots"] == 5
     assert before["gradient_steps"] == 2
     path = main(args + ["--epochs", "2", "--resume", str(path)])
@@ -263,3 +332,11 @@ def test_cli_runs_and_resumes_at_epoch_boundary(tmp_path):
     assert resumed["extra_state"]["epoch"] == 2
     assert resumed["extra_state"]["episode"] == 4
     assert len(resumed["replay"]["columns"][0]) == 12
+    assert resumed["training_config"]["drop_bce_weight"] == .03
+    assert resumed["training_config"]["drop_bce_margin"] == .4
+    without_bce = main(args + ["--epochs", "3", "--resume", str(path), "--drop-bce-weight", "0"])
+    overridden = torch.load(without_bce, weights_only=True)
+    assert overridden["training_config"]["drop_bce_weight"] == 0
+    assert overridden["training_config"]["drop_bce_margin"] == .4
+    assert overridden["training_config"]["communication_weight"] == .01
+    assert without_bce != path
